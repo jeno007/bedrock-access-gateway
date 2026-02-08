@@ -1,5 +1,5 @@
 import time
-from typing import Iterable, Literal
+from typing import Any, Iterable, Literal
 
 from pydantic import BaseModel, Field
 
@@ -210,3 +210,79 @@ class ErrorMessage(BaseModel):
 
 class Error(BaseModel):
     error: ErrorMessage
+
+
+class ResponsesReasoning(BaseModel):
+    effort: Literal["none", "minimal", "low", "medium", "high", "xhigh"] | None = None
+
+
+class ResponsesInputTextPart(BaseModel):
+    type: Literal["input_text", "text", "output_text"] = "input_text"
+    text: str
+
+
+class ResponsesInputImagePart(BaseModel):
+    type: Literal["input_image", "image_url"] = "input_image"
+    image_url: str | ImageUrl
+
+
+class ResponsesMessageInputItem(BaseModel):
+    type: Literal["message"] = "message"
+    role: Literal["system", "developer", "user", "assistant"] = "user"
+    content: str | list[ResponsesInputTextPart | ResponsesInputImagePart] = ""
+
+
+class ResponsesFunctionCallInputItem(BaseModel):
+    type: Literal["function_call"] = "function_call"
+    call_id: str | None = None
+    name: str
+    arguments: str | dict | list | None = None
+
+
+class ResponsesFunctionCallOutputInputItem(BaseModel):
+    type: Literal["function_call_output"] = "function_call_output"
+    call_id: str
+    output: str | dict | list | None = ""
+
+
+class ResponsesFunctionTool(BaseModel):
+    type: Literal["function"] = "function"
+    name: str
+    description: str | None = None
+    parameters: object | None = None
+    strict: bool | None = None
+
+
+class ResponsesToolChoiceFunction(BaseModel):
+    type: Literal["function"] = "function"
+    name: str
+
+
+class ResponsesRequest(BaseModel):
+    model: str = DEFAULT_MODEL
+    input: (
+        str
+        | list[
+            str
+            | ResponsesMessageInputItem
+            | ResponsesFunctionCallInputItem
+            | ResponsesFunctionCallOutputInputItem
+            | dict
+        ]
+        | None
+    ) = None
+    instructions: str | None = None
+    stream: bool = False
+    max_output_tokens: int | None = None
+    temperature: float | None = Field(default=None, le=2.0, ge=0.0)
+    top_p: float | None = Field(default=None, le=1.0, ge=0.0)
+    reasoning: ResponsesReasoning | None = None
+    tools: list[ResponsesFunctionTool | dict[str, Any]] | None = None
+    tool_choice: str | ResponsesToolChoiceFunction | dict | None = "auto"
+    parallel_tool_calls: bool | None = True
+    previous_response_id: str | None = None
+    store: bool | None = None
+    metadata: dict | None = None
+    text: dict | None = None
+    user: str | None = None
+    extra_body: dict | None = None

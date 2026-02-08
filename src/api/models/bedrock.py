@@ -3,8 +3,9 @@ import json
 import logging
 import re
 import time
+import uuid
 from abc import ABC
-from typing import AsyncIterable, Iterable, Literal
+from typing import Any, AsyncIterable, Iterable, Literal
 
 import boto3
 import numpy as np
@@ -35,6 +36,14 @@ from api.schema import (
     ImageContent,
     PromptTokensDetails,
     ResponseFunction,
+    ResponsesFunctionCallInputItem,
+    ResponsesFunctionCallOutputInputItem,
+    ResponsesFunctionTool,
+    ResponsesInputImagePart,
+    ResponsesInputTextPart,
+    ResponsesMessageInputItem,
+    ResponsesRequest,
+    ResponsesToolChoiceFunction,
     TextContent,
     ToolCall,
     ToolContent,
@@ -240,6 +249,748 @@ class BedrockModel(BaseChatModel):
                 status_code=400,
                 detail=error,
             )
+
+    @staticmethod
+    def _generate_response_id() -> str:
+        return "resp_" + str(uuid.uuid4()).replace("-", "")[:24]
+
+    def generate_response_id(self) -> str:
+        return self._generate_response_id()
+
+    @staticmethod
+    def _generate_response_item_id(prefix: str) -> str:
+        return f"{prefix}_{str(uuid.uuid4()).replace('-', '')[:24]}"
+
+    def _coerce_response_input_item_to_dict(self, item: Any) -> dict[str, Any]:
+        if isinstance(
+            item,
+            (
+                ResponsesMessageInputItem,
+                ResponsesFunctionCallInputItem,
+                ResponsesFunctionCallOutputInputItem,
+            ),
+        ):
+            return item.model_dump(exclude_none=True)
+        if isinstance(item, str):
+            return {"type": "message", "role": "user", "content": item}
+        if isinstance(item, dict):
+            return item
+        raise HTTPException(status_code=400, detail=f"Unsupported input item type: {type(item).__name__}")
+
+    def _normalize_response_message_content(self, content: Any) -> str | list[dict[str, Any]]:
+        if isinstance(content, str):
+            return content
+
+        if not isinstance(content, list):
+            return str(content)
+
+        normalized: list[dict[str, Any]] = []
+        for part in content:
+            if isinstance(part, (ResponsesInputTextPart, ResponsesInputImagePart)):
+                part = part.model_dump(exclude_none=True)
+
+            if isinstance(part, str):
+                normalized.append({"type": "text", "text": part})
+                continue
+
+            if not isinstance(part, dict):
+                normalized.append({"type": "text", "text": str(part)})
+                continue
+
+            part_type = part.get("type", "text")
+            if part_type in ("input_text", "text", "output_text"):
+                normalized.append({"type": "text", "text": str(part.get("text", ""))})
+                continue
+
+            if part_type in ("input_image", "image_url"):
+                image_url = part.get("image_url")
+                detail = part.get("detail")
+                if isinstance(image_url, dict):
+                    detail = image_url.get("detail", detail)
+                    image_url = image_url.get("url")
+                if not image_url:
+                    raise HTTPException(status_code=400, detail="Image input must include image_url.")
+
+                image_payload: dict[str, Any] = {"url": str(image_url)}
+                if detail:
+                    image_payload["detail"] = detail
+                normalized.append({"type": "image_url", "image_url": image_payload})
+                continue
+
+            raise HTTPException(status_code=400, detail=f"Unsupported input content type `{part_type}`.")
+
+        if len(normalized) == 1 and normalized[0].get("type") == "text":
+            return normalized[0].get("text", "")
+        return normalized
+
+    def _convert_responses_input_to_messages(
+        self, response_request: ResponsesRequest
+    ) -> list[dict[str, Any]]:
+        messages: list[dict[str, Any]] = []
+
+        if response_request.instructions:
+            messages.append({"role": "developer", "content": response_request.instructions})
+
+        input_payload = response_request.input
+        if isinstance(input_payload, str):
+            messages.append({"role": "user", "content": input_payload})
+            return messages
+
+        if input_payload is None:
+            return messages
+
+        if not isinstance(input_payload, list):
+            raise HTTPException(status_code=400, detail="`input` must be a string or an array.")
+
+        for raw_item in input_payload:
+            item = self._coerce_response_input_item_to_dict(raw_item)
+            item_type = item.get("type")
+            item_role = item.get("role")
+
+            if item_type in (None, "message") or item_role:
+                role = item.get("role", "user")
+                content = self._normalize_response_message_content(item.get("content", ""))
+
+                if role in ("system", "developer"):
+                    if isinstance(content, list):
+                        if any(part.get("type") != "text" for part in content):
+                            raise HTTPException(
+                                status_code=400, detail=f"`{role}` messages only support text content."
+                            )
+                        content = "".join(part.get("text", "") for part in content)
+                    messages.append({"role": role, "content": content})
+                    continue
+
+                if role in ("user", "assistant"):
+                    messages.append({"role": role, "content": content})
+                    continue
+
+                raise HTTPException(status_code=400, detail=f"Unsupported message role `{role}`.")
+
+            if item_type == "function_call_output":
+                call_id = item.get("call_id")
+                if not call_id:
+                    raise HTTPException(status_code=400, detail="`function_call_output` requires `call_id`.")
+                output = item.get("output", "")
+                if not isinstance(output, str):
+                    output = json.dumps(output, ensure_ascii=False)
+                messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": call_id,
+                        "content": output,
+                    }
+                )
+                continue
+
+            if item_type == "function_call":
+                call_id = item.get("call_id") or item.get("id") or self._generate_response_item_id("call")
+                name = item.get("name")
+                if not name:
+                    raise HTTPException(status_code=400, detail="`function_call` requires `name`.")
+                arguments = item.get("arguments", "")
+                if not isinstance(arguments, str):
+                    arguments = json.dumps(arguments, ensure_ascii=False)
+                messages.append(
+                    {
+                        "role": "assistant",
+                        "content": None,
+                        "tool_calls": [
+                            {
+                                "id": call_id,
+                                "type": "function",
+                                "function": {
+                                    "name": name,
+                                    "arguments": arguments,
+                                },
+                            }
+                        ],
+                    }
+                )
+                continue
+
+            raise HTTPException(status_code=400, detail=f"Unsupported input item type `{item_type}`.")
+
+        return messages
+
+    def _convert_responses_tools_to_chat_tools(
+        self, tools: list[ResponsesFunctionTool | dict[str, Any]] | None
+    ) -> list[dict[str, Any]] | None:
+        if not tools:
+            return None
+
+        converted: list[dict[str, Any]] = []
+        for tool in tools:
+            if isinstance(tool, ResponsesFunctionTool):
+                tool_type = tool.type
+                name = tool.name
+                description = tool.description
+                parameters = tool.parameters
+            else:
+                tool_type = tool.get("type")
+                if tool_type != "function":
+                    logger.warning("Ignoring unsupported responses tool type `%s`.", tool_type)
+                    continue
+                function_spec = tool.get("function") if isinstance(tool.get("function"), dict) else tool
+                name = function_spec.get("name")
+                description = function_spec.get("description")
+                parameters = function_spec.get("parameters")
+
+            if not name:
+                raise HTTPException(status_code=400, detail="Function tool requires `name`.")
+
+            if not parameters:
+                parameters = {"type": "object", "properties": {}}
+
+            converted.append(
+                {
+                    "type": "function",
+                    "function": {
+                        "name": name,
+                        "description": description,
+                        "parameters": parameters,
+                    },
+                }
+            )
+        return converted
+
+    def _convert_responses_tool_choice_to_chat(self, tool_choice: Any) -> str | dict[str, Any]:
+        if tool_choice is None:
+            return "auto"
+
+        if isinstance(tool_choice, ResponsesToolChoiceFunction):
+            return {"function": {"name": tool_choice.name}}
+
+        if isinstance(tool_choice, str):
+            if tool_choice in ("auto", "required", "none"):
+                return tool_choice
+            return "auto"
+
+        if isinstance(tool_choice, dict):
+            if tool_choice.get("type") == "function":
+                return {"function": {"name": tool_choice.get("name", "")}}
+
+            if "function" in tool_choice:
+                function = tool_choice.get("function") or {}
+                return {"function": {"name": function.get("name", "")}}
+
+        return "auto"
+
+    def _convert_responses_tool_choice_to_wire(self, tool_choice: Any) -> str | dict[str, Any]:
+        if tool_choice is None:
+            return "auto"
+
+        if isinstance(tool_choice, ResponsesToolChoiceFunction):
+            return {"type": "function", "name": tool_choice.name}
+
+        if isinstance(tool_choice, str):
+            if tool_choice in ("auto", "required", "none"):
+                return tool_choice
+            return "auto"
+
+        if isinstance(tool_choice, dict):
+            if tool_choice.get("type") == "function":
+                return {"type": "function", "name": tool_choice.get("name", "")}
+
+            if "function" in tool_choice:
+                function = tool_choice.get("function") or {}
+                return {"type": "function", "name": function.get("name", "")}
+
+        return "auto"
+
+    def _convert_responses_tools_to_wire(
+        self, tools: list[ResponsesFunctionTool | dict[str, Any]] | None
+    ) -> list[dict[str, Any]]:
+        if not tools:
+            return []
+
+        result: list[dict[str, Any]] = []
+        for tool in tools:
+            if isinstance(tool, ResponsesFunctionTool):
+                params = tool.parameters if tool.parameters else {"type": "object", "properties": {}}
+                tool_item: dict[str, Any] = {
+                    "type": "function",
+                    "name": tool.name,
+                    "description": tool.description,
+                    "parameters": params,
+                }
+                if tool.strict is not None:
+                    tool_item["strict"] = tool.strict
+                result.append(tool_item)
+                continue
+
+            tool_type = tool.get("type")
+            if tool_type == "function":
+                function_spec = tool.get("function") if isinstance(tool.get("function"), dict) else tool
+                params = function_spec.get("parameters") or {"type": "object", "properties": {}}
+                result.append(
+                    {
+                        "type": "function",
+                        "name": function_spec.get("name", ""),
+                        "description": function_spec.get("description"),
+                        "parameters": params,
+                    }
+                )
+                continue
+
+            # Keep unsupported tool definitions in the response envelope for compatibility,
+            # but they are not sent to Bedrock.
+            if isinstance(tool, dict):
+                result.append(tool)
+        return result
+
+    def _normalize_responses_reasoning_effort(
+        self,
+        effort: Literal["none", "minimal", "low", "medium", "high", "xhigh"] | None,
+    ) -> Literal["low", "medium", "high"] | None:
+        if effort is None:
+            return None
+
+        mapping: dict[str, Literal["low", "medium", "high"] | None] = {
+            "none": None,
+            "minimal": "low",
+            "low": "low",
+            "medium": "medium",
+            "high": "high",
+            "xhigh": "high",
+        }
+        normalized = mapping.get(effort)
+        if effort != normalized:
+            logger.warning("Normalized responses.reasoning.effort from `%s` to `%s`.", effort, normalized)
+        return normalized
+
+    def build_chat_request_from_responses(self, response_request: ResponsesRequest) -> ChatRequest:
+        if response_request.previous_response_id:
+            raise HTTPException(
+                status_code=400,
+                detail="`previous_response_id` is not supported yet. Pass full conversation history via `input`.",
+            )
+
+        if response_request.store:
+            raise HTTPException(
+                status_code=400,
+                detail="`store=true` is not supported yet for this proxy.",
+            )
+
+        messages = self._convert_responses_input_to_messages(response_request)
+        if not messages:
+            raise HTTPException(
+                status_code=400,
+                detail="`input` is required when no `instructions` are provided.",
+            )
+
+        tools = self._convert_responses_tools_to_chat_tools(response_request.tools)
+        tool_choice = self._convert_responses_tool_choice_to_chat(response_request.tool_choice)
+
+        if tool_choice == "none":
+            tools = None
+            tool_choice = "auto"
+
+        kwargs: dict[str, Any] = {
+            "messages": messages,
+            "model": response_request.model,
+            "stream": response_request.stream,
+            "temperature": response_request.temperature,
+            "top_p": response_request.top_p,
+            "reasoning_effort": (
+                self._normalize_responses_reasoning_effort(response_request.reasoning.effort)
+                if response_request.reasoning
+                else None
+            ),
+            "tools": tools,
+            "tool_choice": tool_choice,
+            "user": response_request.user,
+            "extra_body": response_request.extra_body,
+        }
+
+        if response_request.max_output_tokens is not None:
+            kwargs["max_tokens"] = response_request.max_output_tokens
+
+        return ChatRequest(**kwargs)
+
+    @staticmethod
+    def _usage_to_responses_usage(usage: Usage | None) -> dict[str, Any] | None:
+        if usage is None:
+            return None
+
+        cached_tokens = 0
+        if usage.prompt_tokens_details:
+            cached_tokens = usage.prompt_tokens_details.cached_tokens
+
+        reasoning_tokens = 0
+        if usage.completion_tokens_details:
+            reasoning_tokens = usage.completion_tokens_details.reasoning_tokens
+
+        return {
+            "input_tokens": usage.prompt_tokens,
+            "input_tokens_details": {
+                "cached_tokens": cached_tokens,
+            },
+            "output_tokens": usage.completion_tokens,
+            "output_tokens_details": {
+                "reasoning_tokens": reasoning_tokens,
+            },
+            "total_tokens": usage.total_tokens,
+        }
+
+    def _build_response_message_item(
+        self,
+        text: str,
+        status: Literal["in_progress", "completed", "incomplete"],
+        item_id: str | None = None,
+    ) -> dict[str, Any]:
+        return {
+            "id": item_id or self._generate_response_item_id("msg"),
+            "type": "message",
+            "status": status,
+            "role": "assistant",
+            "content": [
+                {
+                    "type": "output_text",
+                    "text": text,
+                    "annotations": [],
+                }
+            ],
+        }
+
+    def _build_response_base(
+        self,
+        response_id: str,
+        model: str,
+        output: list[dict[str, Any]],
+        response_request: ResponsesRequest,
+        status: str,
+        created_at: float,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "id": response_id,
+            "object": "response",
+            "created_at": created_at,
+            "model": model,
+            "output": output,
+            "parallel_tool_calls": (
+                True if response_request.parallel_tool_calls is None else response_request.parallel_tool_calls
+            ),
+            "tool_choice": self._convert_responses_tool_choice_to_wire(response_request.tool_choice),
+            "tools": self._convert_responses_tools_to_wire(response_request.tools),
+            "status": status,
+            "error": None,
+            "incomplete_details": None,
+        }
+
+        if response_request.instructions is not None:
+            payload["instructions"] = response_request.instructions
+        if response_request.metadata is not None:
+            payload["metadata"] = response_request.metadata
+        if response_request.temperature is not None:
+            payload["temperature"] = response_request.temperature
+        if response_request.top_p is not None:
+            payload["top_p"] = response_request.top_p
+        if response_request.max_output_tokens is not None:
+            payload["max_output_tokens"] = response_request.max_output_tokens
+        if response_request.user is not None:
+            payload["user"] = response_request.user
+        if response_request.text is not None:
+            payload["text"] = response_request.text
+
+        return payload
+
+    def chat_response_to_responses(
+        self,
+        response_request: ResponsesRequest,
+        chat_response: ChatResponse,
+        response_id: str,
+    ) -> dict[str, Any]:
+        output: list[dict[str, Any]] = []
+        message = chat_response.choices[0].message if chat_response.choices else ChatResponseMessage()
+
+        if message.content is not None:
+            output.append(self._build_response_message_item(text=message.content, status="completed"))
+
+        if message.tool_calls:
+            for tool_call in message.tool_calls:
+                call_id = tool_call.id or self._generate_response_item_id("call")
+                output.append(
+                    {
+                        "id": self._generate_response_item_id("fc"),
+                        "type": "function_call",
+                        "status": "completed",
+                        "name": tool_call.function.name or "",
+                        "arguments": tool_call.function.arguments or "",
+                        "call_id": call_id,
+                    }
+                )
+
+        payload = self._build_response_base(
+            response_id=response_id,
+            model=chat_response.model,
+            output=output,
+            response_request=response_request,
+            status="completed",
+            created_at=float(chat_response.created),
+        )
+        payload["completed_at"] = time.time()
+        payload["usage"] = self._usage_to_responses_usage(chat_response.usage)
+        return payload
+
+    @staticmethod
+    def _response_event_to_bytes(event: dict[str, Any]) -> bytes:
+        return f"data: {json.dumps(event, ensure_ascii=False)}\n\n".encode("utf-8")
+
+    async def _iter_chat_stream_responses(
+        self,
+        chat_request: ChatRequest,
+        message_id: str,
+    ) -> AsyncIterable[ChatStreamResponse]:
+        response = await self._invoke_bedrock(chat_request, stream=True)
+        stream = response.get("stream")
+        self.think_emitted = False
+        try:
+            async for chunk in self._async_iterate(stream):
+                args = {"model_id": chat_request.model, "message_id": message_id, "chunk": chunk}
+                stream_response = self._create_response_stream(**args)
+                if not stream_response:
+                    continue
+                if DEBUG:
+                    logger.info("Proxy response :" + stream_response.model_dump_json())
+                yield stream_response
+        finally:
+            self.think_emitted = False
+
+    async def responses_stream(
+        self,
+        chat_request: ChatRequest,
+        response_request: ResponsesRequest,
+        response_id: str,
+    ) -> AsyncIterable[bytes]:
+        created_at = time.time()
+        sequence_number = 1
+
+        def next_event(event_type: str, **kwargs: Any) -> dict[str, Any]:
+            nonlocal sequence_number
+            event: dict[str, Any] = {
+                "type": event_type,
+                "sequence_number": sequence_number,
+            }
+            event.update(kwargs)
+            sequence_number += 1
+            return event
+
+        output_items: list[dict[str, Any]] = []
+        message_state: dict[str, Any] | None = None
+        tool_states: dict[int, dict[str, Any]] = {}
+        usage_payload: dict[str, Any] | None = None
+
+        base_response = self._build_response_base(
+            response_id=response_id,
+            model=chat_request.model,
+            output=[],
+            response_request=response_request,
+            status="in_progress",
+            created_at=created_at,
+        )
+
+        try:
+            yield self._response_event_to_bytes(next_event("response.created", response=base_response))
+            yield self._response_event_to_bytes(next_event("response.in_progress", response=base_response))
+
+            async for stream_response in self._iter_chat_stream_responses(chat_request, response_id):
+                if stream_response.choices:
+                    choice = stream_response.choices[0]
+                    delta = choice.delta
+
+                    if delta.content is not None:
+                        if message_state is None:
+                            message_item = self._build_response_message_item(text="", status="in_progress")
+                            message_state = {
+                                "item": message_item,
+                                "output_index": len(output_items),
+                            }
+                            output_items.append(message_item)
+                            yield self._response_event_to_bytes(
+                                next_event(
+                                    "response.output_item.added",
+                                    output_index=message_state["output_index"],
+                                    item=message_item,
+                                )
+                            )
+
+                        message_state["item"]["content"][0]["text"] += delta.content
+                        yield self._response_event_to_bytes(
+                            next_event(
+                                "response.output_text.delta",
+                                output_index=message_state["output_index"],
+                                item_id=message_state["item"]["id"],
+                                content_index=0,
+                                delta=delta.content,
+                                logprobs=[],
+                            )
+                        )
+
+                    if delta.tool_calls:
+                        for tool_call in delta.tool_calls:
+                            tool_index = tool_call.index if tool_call.index is not None else len(tool_states)
+                            tool_state = tool_states.get(tool_index)
+
+                            if tool_state is None:
+                                call_id = tool_call.id or self._generate_response_item_id("call")
+                                tool_item = {
+                                    "id": self._generate_response_item_id("fc"),
+                                    "type": "function_call",
+                                    "status": "in_progress",
+                                    "name": tool_call.function.name or "",
+                                    "arguments": "",
+                                    "call_id": call_id,
+                                }
+                                tool_state = {
+                                    "item": tool_item,
+                                    "output_index": len(output_items),
+                                }
+                                tool_states[tool_index] = tool_state
+                                output_items.append(tool_item)
+                                yield self._response_event_to_bytes(
+                                    next_event(
+                                        "response.output_item.added",
+                                        output_index=tool_state["output_index"],
+                                        item=tool_item,
+                                    )
+                                )
+
+                            if tool_call.function.name and not tool_state["item"]["name"]:
+                                tool_state["item"]["name"] = tool_call.function.name
+
+                            args_delta = tool_call.function.arguments or ""
+                            if not isinstance(args_delta, str):
+                                args_delta = json.dumps(args_delta, ensure_ascii=False)
+                            if args_delta:
+                                tool_state["item"]["arguments"] += args_delta
+                                yield self._response_event_to_bytes(
+                                    next_event(
+                                        "response.function_call_arguments.delta",
+                                        output_index=tool_state["output_index"],
+                                        item_id=tool_state["item"]["id"],
+                                        delta=args_delta,
+                                    )
+                                )
+
+                    if choice.finish_reason:
+                        if choice.finish_reason == "tool_calls":
+                            for key in sorted(tool_states.keys()):
+                                tool_state = tool_states[key]
+                                if tool_state["item"]["status"] == "completed":
+                                    continue
+                                tool_state["item"]["status"] = "completed"
+                                yield self._response_event_to_bytes(
+                                    next_event(
+                                        "response.function_call_arguments.done",
+                                        output_index=tool_state["output_index"],
+                                        item_id=tool_state["item"]["id"],
+                                        name=tool_state["item"]["name"],
+                                        arguments=tool_state["item"]["arguments"],
+                                    )
+                                )
+                                yield self._response_event_to_bytes(
+                                    next_event(
+                                        "response.output_item.done",
+                                        output_index=tool_state["output_index"],
+                                        item=tool_state["item"],
+                                    )
+                                )
+                        elif message_state and message_state["item"]["status"] != "completed":
+                            message_state["item"]["status"] = "completed"
+                            final_text = message_state["item"]["content"][0]["text"]
+                            yield self._response_event_to_bytes(
+                                next_event(
+                                    "response.output_text.done",
+                                    output_index=message_state["output_index"],
+                                    item_id=message_state["item"]["id"],
+                                    content_index=0,
+                                    text=final_text,
+                                    logprobs=[],
+                                )
+                            )
+                            yield self._response_event_to_bytes(
+                                next_event(
+                                    "response.output_item.done",
+                                    output_index=message_state["output_index"],
+                                    item=message_state["item"],
+                                )
+                            )
+
+                if stream_response.usage:
+                    usage_payload = self._usage_to_responses_usage(stream_response.usage)
+
+            if message_state and message_state["item"]["status"] != "completed":
+                message_state["item"]["status"] = "completed"
+                final_text = message_state["item"]["content"][0]["text"]
+                yield self._response_event_to_bytes(
+                    next_event(
+                        "response.output_text.done",
+                        output_index=message_state["output_index"],
+                        item_id=message_state["item"]["id"],
+                        content_index=0,
+                        text=final_text,
+                        logprobs=[],
+                    )
+                )
+                yield self._response_event_to_bytes(
+                    next_event(
+                        "response.output_item.done",
+                        output_index=message_state["output_index"],
+                        item=message_state["item"],
+                    )
+                )
+
+            for key in sorted(tool_states.keys()):
+                tool_state = tool_states[key]
+                if tool_state["item"]["status"] == "completed":
+                    continue
+                tool_state["item"]["status"] = "completed"
+                yield self._response_event_to_bytes(
+                    next_event(
+                        "response.function_call_arguments.done",
+                        output_index=tool_state["output_index"],
+                        item_id=tool_state["item"]["id"],
+                        name=tool_state["item"]["name"],
+                        arguments=tool_state["item"]["arguments"],
+                    )
+                )
+                yield self._response_event_to_bytes(
+                    next_event(
+                        "response.output_item.done",
+                        output_index=tool_state["output_index"],
+                        item=tool_state["item"],
+                    )
+                )
+
+            completed_response = self._build_response_base(
+                response_id=response_id,
+                model=chat_request.model,
+                output=output_items,
+                response_request=response_request,
+                status="completed",
+                created_at=created_at,
+            )
+            completed_response["completed_at"] = time.time()
+            if usage_payload is not None:
+                completed_response["usage"] = usage_payload
+
+            yield self._response_event_to_bytes(next_event("response.completed", response=completed_response))
+        except Exception as e:
+            logger.error("Responses stream error for model %s: %s", chat_request.model, str(e))
+            failed_response = self._build_response_base(
+                response_id=response_id,
+                model=chat_request.model,
+                output=output_items,
+                response_request=response_request,
+                status="failed",
+                created_at=created_at,
+            )
+            failed_response["error"] = {"code": "server_error", "message": str(e), "param": None}
+            yield self._response_event_to_bytes(
+                next_event("error", code="server_error", message=str(e), param=None)
+            )
+            yield self._response_event_to_bytes(next_event("response.failed", response=failed_response))
 
     def _resolve_to_foundation_model(self, model_id: str) -> str:
         """
